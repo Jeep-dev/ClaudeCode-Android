@@ -37,7 +37,7 @@ import org.tukaani.xz.XZInputStream
 /**
  * The Linux userland Claude Code runs in, inside this app: Alpine (with Claude Code, Python and
  * git) run directly in the phone's Linux kernel via root chroot (no proot / ptrace); Claude Code
- * itself is downloaded into it by claude-update. Built by code/runtime/*.sh in CI; the userland
+ * itself is downloaded into it by claude-update. Built by scripts in code/runtime in CI; the userland
  * (rootfs.tar.xz) is downloaded from where CI published it (assets/runtime/rootfs.url), once per
  * userland, unless the APK carries it (a build of its own).
  */
