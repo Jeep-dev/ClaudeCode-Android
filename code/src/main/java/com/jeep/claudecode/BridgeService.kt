@@ -24,16 +24,17 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Keeps the bridge (and so Claude Code) running in this app's own process tree: a foreground
- * service holding a wake lock that is never released, which starts the bridge in the userland
- * (as root in a native chroot, under proot otherwise) when asked and again when it dies on its
- * own.
+ * service holding a wake lock that is never released, which starts the bridge in native root
+ * chroot when asked and again when it dies on its own.
  */
 class BridgeService : Service() {
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var userland: Userland
     private var wake: PowerManager.WakeLock? = null
-    /** The bridge's process: set and cleared on the worker, read by the watcher and onDestroy (a watcher must see it replaced or stopped). */
+    private val procLock = Any()
+    /** The bridge's process: set and cleared under procLock, read by the watcher and onDestroy. */
     @Volatile private var proc: Process? = null
+    @Volatile private var destroyed = false
     /** Restarts after the bridge died on its own, in the last minute: a crash loop stops at three. */
     private val deaths = LongArray(3)
     private var deathCount = 0
@@ -80,24 +81,26 @@ class BridgeService : Service() {
 
     override fun onDestroy() {
         unregisterReceiver(zone)
-        worker.shutdownNow()
-        val p = proc
-        proc = null // its watcher must not start another on the stopped worker
-        // A bridge running as root (native chroot) cannot be signalled by this app: it watches
-        // this file. proot's, this app's uid, would still take the signal.
-        try {
-            Userland.write(userland.file(Userland.HOME + "/.ccapp/bridge.stop"), "stop\n")
-        } catch (e: IOException) {
-            log("could not write the bridge stop file: $e")
+        val p: Process?
+        synchronized(procLock) {
+            destroyed = true
+            p = proc
+            proc = null // its watcher must not start another on the stopped worker
         }
-        p?.destroy()
+        worker.shutdownNow()
+        val pid = userland.stopBridge(false)
+        if (p != null) {
+            if (pid > 0) p.destroy() else p.destroyForcibly()
+        }
         wake?.let { if (it.isHeld) it.release() }
         super.onDestroy()
     }
 
     /** Stops the running bridge, if any, and starts a new one. On the worker thread. */
     private fun run(reason: String) {
+        if (destroyed) return
         stopBridge()
+        if (destroyed) return
         if (!userland.ready()) {
             log("not started ($reason): the userland is not unpacked")
             return
@@ -112,9 +115,15 @@ class BridgeService : Service() {
             pb.redirectErrorStream(true)
             if (userland.log.length() > 300_000) userland.log.delete()
             pb.redirectOutput(ProcessBuilder.Redirect.appendTo(userland.log))
-            log("starting the bridge ($reason, " + (if (userland.nativeMode) "native chroot" else "proot") + ")")
+            log("starting the bridge ($reason)")
             val p = pb.start()
-            proc = p
+            synchronized(procLock) {
+                if (destroyed) {
+                    p.destroyForcibly()
+                    return
+                }
+                proc = p
+            }
             Thread({ watch(p) }, "bridge-watch").apply {
                 isDaemon = true
                 start()
@@ -125,21 +134,28 @@ class BridgeService : Service() {
     }
 
     /**
-     * Stops the running bridge. A bridge running as root in a native chroot cannot be signalled by
-     * this app, so the bridge is told by a file it watches: it ends its conversations and exits,
-     * and the chroot's root shell (or proot) then ends with it.
+     * Stops the running bridge. The bridge runs as real root in chroot, so signals are sent via su:
+     * it ends its conversations and exits, and the isolated mount namespace tears down with it.
      */
     private fun stopBridge() {
-        val p = proc
-        proc = null
-        try {
-            Userland.write(userland.file(Userland.HOME + "/.ccapp/bridge.stop"), "stop\n")
-        } catch (e: IOException) {
-            log("could not write the bridge stop file: $e")
+        val p: Process?
+        synchronized(procLock) {
+            p = proc
+            proc = null
         }
-        if (p == null) return
+        if (p == null) {
+            userland.stopBridge(true)
+            return
+        }
+        val pid = userland.stopBridge(false)
+        if (pid <= 0) {
+            p.destroyForcibly()
+            return
+        }
         try {
-            if (!p.waitFor(6, TimeUnit.SECONDS)) log("the bridge did not stop within 6 s")
+            if (p.waitFor(6, TimeUnit.SECONDS)) return
+            userland.signalBridge(pid, 9)
+            if (!p.waitFor(2, TimeUnit.SECONDS)) p.destroyForcibly()
         } catch (ignored: InterruptedException) {
             Thread.currentThread().interrupt()
         }
@@ -171,6 +187,10 @@ class BridgeService : Service() {
         }
         log("the bridge exited with $code")
         if (proc !== p) return // replaced or stopped on purpose
+        if (code != 0 && !Userland.hasRoot()) {
+            log("not restarting: root permission not granted")
+            return
+        }
         val now = System.currentTimeMillis()
         val recent = deaths.count { now - it < 60_000 }
         if (recent >= deaths.size) {

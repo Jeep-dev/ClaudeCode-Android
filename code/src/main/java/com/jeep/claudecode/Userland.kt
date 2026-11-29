@@ -1,11 +1,9 @@
 package com.jeep.claudecode
 
 import android.content.Context
-import android.content.pm.PackageManager
 import android.content.res.AssetManager
 import android.net.ConnectivityManager
 import android.os.Environment
-import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -29,42 +27,27 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.security.NoSuchAlgorithmException
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.util.Arrays
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
-import java.util.zip.ZipFile
 import kotlin.math.max
 import kotlin.math.min
 import org.tukaani.xz.XZInputStream
 
 /**
  * The Linux userland Claude Code runs in, inside this app: Alpine (with Claude Code, Python and
- * git). When the phone is rooted the userland runs as a native chroot, as root (mounts made by
- * the root shell; a keeper gives what it writes back to this app's uid, and the bridge's socket
- * is its too); otherwise it runs under Termux's proot, as before. Built by the scripts in
- * code/runtime in CI; proot comes in the APK, the userland (rootfs.tar.xz) is downloaded from
- * where CI published it (assets/runtime/rootfs.url), once per userland, unless the APK carries
- * it (a build of its own).
+ * git) run directly in the phone's Linux kernel via root chroot (no proot / ptrace); Claude Code
+ * itself is downloaded into it by claude-update. Built by code/runtime/*.sh in CI; the userland
+ * (rootfs.tar.xz) is downloaded from where CI published it (assets/runtime/rootfs.url), once per
+ * userland, unless the APK carries it (a build of its own).
  */
 class Userland(context: Context) {
     private val context: Context = context.applicationContext
     @JvmField val base: File = this.context.filesDir
     @JvmField val rootfs = File(base, "rootfs")
-    @JvmField val bin = File(base, "proot")
     @JvmField val tmp = File(base, "tmp")
     @JvmField val log = File(base, "runtime.log")
-    /** The script the root shell runs for a native chroot start (written before each use). */
-    private val nativeScript = File(base, "native.sh")
-    /** True once root was granted and the userland runs as a chroot; false for proot. */
-    @JvmField @Volatile var nativeMode = false
-    /** The su that gave root, once found. */
-    @Volatile private var suPath: String? = null
-    /** 0: not looked at, 1: root, 2: not (asked again after a while). */
-    @Volatile private var rootState = 0
-    private var rootFailedAt = 0L
-    private val rootLock = Any()
+    private val chrootExec = File(base, CHROOT_EXEC)
 
     /** The id of the userland in this APK; null when the APK carries none (a local build). */
     fun bundled(): String? = try {
@@ -114,35 +97,39 @@ class Userland(context: Context) {
         val line = StringBuilder()
         val tail = StringBuilder()
         val percent = Pattern.compile("^\\s*(\\d{1,3})\\s+\\S+\\s+\\d")
-        InputStreamReader(p.inputStream, Charsets.UTF_8).use { input ->
-            while (true) {
-                val c = input.read()
-                if (c < 0) break
-                if (c != '\r'.code && c != '\n'.code) {
-                    line.append(c.toChar())
-                    continue
-                }
-                // curl's progress: "  45  180M   45 81.2M ..." on one line, rewritten with \r
-                val m = percent.matcher(line)
-                if (m.find()) status("下载 Claude Code " + m.group(1) + "%")
-                else if (line.isNotEmpty()) tail.append(line).append('\n')
-                line.setLength(0)
-            }
-        }
         try {
-            if (p.waitFor() != 0 || !hasClaude()) {
-                val t = tail.toString().trim()
-                throw IOException("没能装上 Claude Code" + if (t.isEmpty()) "" else "：" + t.substring(max(0, t.length - 300)))
+            InputStreamReader(p.inputStream, Charsets.UTF_8).use { input ->
+                while (true) {
+                    val c = input.read()
+                    if (c < 0) break
+                    if (c != '\r'.code && c != '\n'.code) {
+                        line.append(c.toChar())
+                        continue
+                    }
+                    // curl's progress: "  45  180M   45 81.2M ..." on one line, rewritten with \r
+                    val m = percent.matcher(line)
+                    if (m.find()) status("下载 Claude Code " + m.group(1) + "%")
+                    else if (line.isNotEmpty()) tail.append(line).append('\n')
+                    line.setLength(0)
+                }
             }
-        } catch (e: InterruptedException) {
-            p.destroy()
-            throw IOException("被打断了")
+            try {
+                if (p.waitFor() != 0 || !hasClaude()) {
+                    val t = tail.toString().trim()
+                    throw IOException("没能装上 Claude Code" + if (t.isEmpty()) "" else "：" + t.substring(max(0, t.length - 300)))
+                }
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IOException("被打断了")
+            }
+        } finally {
+            if (p.isAlive) p.destroyForcibly()
         }
     }
 
     /**
-     * Unpacks proot and the userland over what is there (files in /root and installed packages
-     * stay), downloading the userland first when the APK does not carry it. Tells how far it is.
+     * Unpacks the userland over what is there (files in /root and installed packages stay),
+     * downloading the userland first when the APK does not carry it. Tells how far it is.
      */
     @Throws(IOException::class)
     fun install(status: (String) -> Unit) {
@@ -162,14 +149,7 @@ class Userland(context: Context) {
         }
         val download = File(base, "rootfs-$id.tar.xz")
         if (!inApk) fetch(read(assets.open("runtime/rootfs.url")).trim(), read(assets.open("runtime/rootfs.sha256")).trim(), download, status)
-        mkdirs(bin)
         mkdirs(tmp)
-        for (name in PROOT_FILES) {
-            val f = File(bin, name)
-            f.delete()
-            assets.open("runtime/$name").use { input -> FileOutputStream(f).use { out -> copy(input, out) } }
-            chmod(f, "700".toInt(8))
-        }
         marker().delete()
         val total = if (inApk) assetLength(assets, "runtime/rootfs.tar.xz") else download.length()
         val source = if (inApk) assets.open("runtime/rootfs.tar.xz", AssetManager.ACCESS_STREAMING) else FileInputStream(download)
@@ -231,280 +211,184 @@ class Userland(context: Context) {
 
     // ---- running ----
 
+    @Throws(IOException::class)
+    fun command(vararg args: String): List<String> = command(false, *args)
+
     /**
-     * The command running args in the userland (as root in a native chroot, as the app's uid
-     * under proot, in /root): the root shell and a chroot when root is given, proot otherwise.
-     * The environment for it is in [env].
+     * The native root chroot command running args (inside the userland, as real uid=0 in /root,
+     * with no proot/ptrace); the host environment for it is in [env].
      */
     @Throws(IOException::class)
-    fun command(vararg args: String): List<String> {
+    fun command(checkRoot: Boolean, vararg args: String): List<String> {
         prepare()
-        return if (useChroot()) nativeCommand(args) else prootCommand(args)
-    }
-
-    /**
-     * The proot command running args as this app's own uid, whatever the userland runs as: rish
-     * is Shizuku's, which knows this app by its uid and not root's. Its environment is [appEnv].
-     */
-    @Throws(IOException::class)
-    fun commandAsApp(vararg args: String): List<String> {
-        prepare()
-        return prootCommand(args)
-    }
-
-    /**
-     * Answers whether root is there, asking for it the first time (the manager shows its prompt
-     * then) and again after a refusal, not within the minute.
-     */
-    private fun useChroot(): Boolean {
-        if (rootState == 1) return true
-        synchronized(rootLock) {
-            if (rootState == 1) return true
-            if (rootState == 2 && SystemClock.elapsedRealtime() - rootFailedAt < 60_000) return false
-            val version = try {
-                context.packageManager.getPackageInfo(context.packageName, 0).versionName
-            } catch (e: Exception) {
-                "?"
-            }
-            appendLog("app $version (uid " + Os.getuid() + "): asking for root")
-            val su = probeRoot()
-            if (su != null) {
-                suPath = su
-                val (works, why) = chrootWorks(su)
-                if (works) {
-                    rootState = 1
-                    nativeMode = true
-                    appendLog("root: granted, the userland runs as a chroot")
-                    return true
-                }
-                appendLog("root: granted but the chroot did not start; using proot" + if (why.isEmpty()) "" else ": $why")
-            }
-            rootState = 2
-            rootFailedAt = SystemClock.elapsedRealtime()
-            nativeMode = false
-            if (su == null) appendLog("root: not given, the userland runs under proot")
-            return false
+        if (checkRoot && !hasRoot()) {
+            throw IOException("未获得 Root 权限：请在 KernelSU / SukiSU / Magisk 中授予本应用 Root 权限")
         }
-    }
-
-    /**
-     * The su path that gave root, trying the usual ones; null when none does. Each try is written
-     * to the run log with its exit code and what it printed: which path failed, and how, is what
-     * tells a missing su from one the manager refused.
-     */
-    private fun probeRoot(): String? {
-        for (path in SU_PATHS) {
-            try {
-                val pb = ProcessBuilder(path, "-c", "id")
-                pb.redirectErrorStream(true)
-                // The app's own environment, with a PATH su's `id` is found through.
-                pb.environment()["PATH"] = "/system/bin:/system/xbin"
-                val p = pb.start()
-                val out = StringBuilder()
-                val reader = drain(p.inputStream, out)
-                if (!p.waitFor(20, TimeUnit.SECONDS)) {
-                    p.destroy()
-                    appendLog("su $path: no answer in 20 s")
-                    return null // asked, and left unanswered: not root this time
-                }
-                reader.join(1000)
-                val text = out.toString().trim().replace('\n', ' ')
-                val code = p.exitValue()
-                if (text.contains("uid=0")) {
-                    appendLog("su $path: root (exit $code)")
-                    return path
-                }
-                appendLog("su $path: exit $code" + if (text.isEmpty()) "" else ": " + text.takeLast(240))
-            } catch (e: IOException) {
-                appendLog("su $path: " + (e.message ?: e.toString()))
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return null
-            }
-        }
-        return null
-    }
-
-    /**
-     * Runs `/bin/busybox true` through the whole native start (unshare, the mounts, chroot) once:
-     * root being there says nothing of whether this Android lets a chroot be made.
-     * False, with what it printed, when it does not, so proot is used instead of a bridge that
-     * never starts.
-     */
-    private fun chrootWorks(su: String): Pair<Boolean, String> {
-        val line = shQuote(nativeScript.path) + " " + shQuote("/bin/busybox") + " " + shQuote("true")
-        return try {
-            val pb = ProcessBuilder(su, "-c", line)
-            pb.redirectErrorStream(true)
-            val env = pb.environment()
-            env.clear()
-            env["PATH"] = "/system/bin:/system/xbin"
-            val p = pb.start()
-            val out = StringBuilder()
-            val reader = drain(p.inputStream, out)
-            val ended = p.waitFor(30, TimeUnit.SECONDS)
-            if (!ended) p.destroy()
-            reader.join(1000)
-            val text = out.toString().trim()
-            val ok = ended && p.exitValue() == 0
-            Pair(ok, if (ok) "" else text.substring(max(0, text.length - 300)))
-        } catch (e: IOException) {
-            Pair(false, e.message ?: e.toString())
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            Pair(false, "interrupted")
-        }
-    }
-
-    /** Reads a process's output on a thread of its own, into out; joined by the caller. */
-    private fun drain(input: InputStream, out: StringBuilder): Thread {
-        val reader = Thread {
-            try {
-                InputStreamReader(input, Charsets.UTF_8).use { source ->
-                    val buf = CharArray(4096)
-                    while (true) {
-                        val n = source.read(buf)
-                        if (n <= 0) break
-                        out.append(buf, 0, n)
-                    }
-                }
-            } catch (ignored: IOException) {
-                // what was read
-            }
-        }
-        reader.isDaemon = true
-        reader.start()
-        return reader
-    }
-
-    /** The root shell running the native chroot script with args. */
-    private fun nativeCommand(args: Array<out String>): List<String> {
-        val line = StringBuilder(shQuote(nativeScript.path))
-        for (a in args) line.append(' ').append(shQuote(a))
-        return listOf(suPath ?: SU_PATHS[0], "-c", line.toString())
-    }
-
-    /** The proot command running args (inside the userland, as root in /root). */
-    private fun prootCommand(args: Array<out String>): List<String> {
-        val c = ArrayList<String>()
-        c += File(bin, "proot").path
-        c += listOf("--kill-on-exit", "--link2symlink", "-0", "-r", rootfs.path)
-        for (b in arrayOf("/dev", "/proc", "/sys", "/proc/self/fd:/dev/fd")) c += listOf("-b", b)
-        c += listOf("-b", File(rootfs, "tmp").path + ":/dev/shm")
-        val procs = File(base, "proc")
-        for (name in arrayOf("stat", "loadavg", "uptime", "version", "vmstat")) {
-            if (readable(File("/proc/$name"))) continue
-            c += listOf("-b", File(procs, name).path + ":/proc/" + name)
-        }
-        // Android's own system, for its programs (app_process for rish): at the same paths.
-        for (d in ANDROID_DIRS) if (File(d).exists()) c += listOf("-b", d)
-        val sd = storage()
-        if (sd != null) c += listOf("-b", sd.path + ":/sdcard", "-b", "/storage")
-        c += listOf("-w", HOME, "/usr/bin/env", "-i", "HOME=$HOME", "USER=root",
-            "PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
-            "SHELL=/bin/bash", "LANG=C.UTF-8", "TERM=xterm-256color", "TMPDIR=/tmp",
-            // Root in proot is this app's own user: let Claude Code skip permission prompts as root.
-            "IS_SANDBOX=1",
-            // Claude Code changes only when claude-update is run.
-            "DISABLE_AUTOUPDATER=1",
-            "USE_BUILTIN_RIPGREP=0")
-        c.addAll(args)
-        return c
+        val inner = StringBuilder()
+        inner.append("/system/bin/sh ")
+            .append(shellQuote(chrootExec.path))
+            .append(' ')
+            .append(shellQuote(rootfs.path))
+            .append(' ')
+            .append(android.os.Process.myUid())
+        for (a in args) inner.append(' ').append(shellQuote(a))
+        return listOf("/system/bin/sh", "-c", "exec su -c " + shellQuote(inner.toString()))
     }
 
     fun env(pb: ProcessBuilder) {
         pb.environment().clear()
-        for (kv in env()) pb.environment()[kv.substring(0, kv.indexOf('='))] = kv.substring(kv.indexOf('=') + 1)
+        for (kv in env()) {
+            val eq = kv.indexOf('=')
+            pb.environment()[kv.substring(0, eq)] = kv.substring(eq + 1)
+        }
     }
 
-    /** The environment the command runs with, as KEY=value: proot's own, or the root shell's. */
-    fun env(): Array<String> = if (nativeMode) {
-        arrayOf("PATH=/system/bin:/system/xbin", "HOME=" + base.path)
-    } else {
-        appEnv()
-    }
+    /** Host environment for launching su + chroot, as KEY=value. */
+    fun env(): Array<String> = arrayOf("PATH=$HOST_PATH", "HOME=" + base.path)
 
-    /** proot's own environment, as KEY=value (what [commandAsApp] runs with). */
-    fun appEnv(): Array<String> = arrayOf("PROOT_TMP_DIR=" + tmp.path, "PROOT_LOADER=" + File(bin, "loader").path,
-        "LD_LIBRARY_PATH=" + bin.path, "PATH=/system/bin", "HOME=" + base.path)
-
-    /** As [env], for [commandAsApp]. */
-    fun appEnv(pb: ProcessBuilder) {
-        pb.environment().clear()
-        for (kv in appEnv()) pb.environment()[kv.substring(0, kv.indexOf('='))] = kv.substring(kv.indexOf('=') + 1)
+    /**
+     * Writes the host helper script that enters an isolated mount namespace (unshare -m),
+     * bind-mounts Linux virtual filesystems and Android host directories with real root
+     * permissions, and execs into the Alpine rootfs via kernel chroot.
+     */
+    @Throws(IOException::class)
+    private fun writeChrootExec() {
+        val script = "#!/system/bin/sh\n" +
+            "set -eu\n" +
+            "ROOTFS=\"\$1\"\n" +
+            "APP_UID=\"\$2\"\n" +
+            "shift 2\n" +
+            "\n" +
+            "if [ \"\${1:-}\" != \"--in-ns\" ]; then\n" +
+            "  if command -v unshare >/dev/null 2>&1 && unshare -m true 2>/dev/null; then\n" +
+            "    exec unshare -m /system/bin/sh \"\$0\" \"\$ROOTFS\" \"\$APP_UID\" --in-ns \"\$@\"\n" +
+            "  elif command -v toybox >/dev/null 2>&1 && toybox unshare -m true 2>/dev/null; then\n" +
+            "    exec toybox unshare -m /system/bin/sh \"\$0\" \"\$ROOTFS\" \"\$APP_UID\" --in-ns \"\$@\"\n" +
+            "  else\n" +
+            "    echo 'chroot-exec: unshare -m not available; refusing to mount in shared host namespace' >&2\n" +
+            "    exit 1\n" +
+            "  fi\n" +
+            "else\n" +
+            "  shift\n" +
+            "fi\n" +
+            "\n" +
+            "# Fail-closed mount namespace isolation: Android's /data is a shared mount group,\n" +
+            "# and toybox's mount does NOT recursively apply rslave/rprivate. Use Alpine's musl\n" +
+            "# busybox (or KSU busybox) to execute real MS_REC|MS_SLAVE + MS_REC|MS_PRIVATE\n" +
+            "# before creating any bind mounts under \$ROOTFS.\n" +
+            "LD=\"\$ROOTFS/lib/ld-musl-aarch64.so.1\"\n" +
+            "[ -x \"\$LD\" ] || LD=\"\$ROOTFS/lib/ld-musl-x86_64.so.1\"\n" +
+            "BB=\"\$ROOTFS/bin/busybox\"\n" +
+            "if [ -x \"\$LD\" ] && [ -x \"\$BB\" ]; then\n" +
+            "  \"\$LD\" \"\$BB\" mount --make-rslave /\n" +
+            "  \"\$LD\" \"\$BB\" mount --make-rprivate /\n" +
+            "elif [ -x /data/adb/ksu/bin/busybox ]; then\n" +
+            "  /data/adb/ksu/bin/busybox mount --make-rslave /\n" +
+            "  /data/adb/ksu/bin/busybox mount --make-rprivate /\n" +
+            "else\n" +
+            "  echo 'chroot-exec: no busybox available for recursive mount isolation' >&2\n" +
+            "  exit 1\n" +
+            "fi\n" +
+            "\n" +
+            "bind_dir() {\n" +
+            "  src=\"\$1\"\n" +
+            "  dst=\"\$ROOTFS\$2\"\n" +
+            "  [ -d \"\$src\" ] || return 0\n" +
+            "  mkdir -p \"\$dst\" 2>/dev/null || true\n" +
+            "  mount --bind \"\$src\" \"\$dst\" 2>/dev/null || mount -o bind \"\$src\" \"\$dst\" 2>/dev/null || true\n" +
+            "}\n" +
+            "\n" +
+            "rbind_dir() {\n" +
+            "  src=\"\$1\"\n" +
+            "  dst=\"\$ROOTFS\$2\"\n" +
+            "  [ -d \"\$src\" ] || return 0\n" +
+            "  mkdir -p \"\$dst\" 2>/dev/null || true\n" +
+            "  mount --rbind \"\$src\" \"\$dst\" 2>/dev/null || mount -o rbind \"\$src\" \"\$dst\" 2>/dev/null || bind_dir \"\$src\" \"\$2\"\n" +
+            "}\n" +
+            "\n" +
+            "bind_dir /dev /dev\n" +
+            "bind_dir /dev/pts /dev/pts\n" +
+            "bind_dir /dev/binderfs /dev/binderfs\n" +
+            "bind_dir /proc /proc\n" +
+            "bind_dir /sys /sys\n" +
+            "mkdir -p \"\$ROOTFS/dev/shm\" 2>/dev/null || true\n" +
+            "mount -t tmpfs tmpfs \"\$ROOTFS/dev/shm\" 2>/dev/null || bind_dir \"\$ROOTFS/tmp\" /dev/shm\n" +
+            "\n" +
+            "bind_dir /system /system\n" +
+            "rbind_dir /apex /apex\n" +
+            "bind_dir /linkerconfig /linkerconfig\n" +
+            "bind_dir /vendor /vendor\n" +
+            "bind_dir /product /product\n" +
+            "bind_dir /system_ext /system_ext\n" +
+            "bind_dir /odm /odm\n" +
+            "bind_dir /data /data\n" +
+            "rbind_dir /storage /storage\n" +
+            "if [ -d /storage/emulated/0 ]; then\n" +
+            "  bind_dir /storage/emulated/0 /sdcard\n" +
+            "elif [ -d /sdcard ]; then\n" +
+            "  bind_dir /sdcard /sdcard\n" +
+            "fi\n" +
+            "\n" +
+            "mkdir -p \"\$ROOTFS/root/.ccapp\" \"\$ROOTFS/root/.claude\" \"\$ROOTFS/root/work\" \"\$ROOTFS/tmp\" 2>/dev/null || true\n" +
+            "chmod 1777 \"\$ROOTFS/tmp\" 2>/dev/null || true\n" +
+            "if [ -n \"\$APP_UID\" ] && [ \"\$APP_UID\" != \"0\" ]; then\n" +
+            "  chown \"\$APP_UID:\$APP_UID\" \"\$ROOTFS/root/.ccapp\" \"\$ROOTFS/root/.claude\" 2>/dev/null || true\n" +
+            "  [ -e \"\$ROOTFS/root/.claude.json\" ] && chown \"\$APP_UID:\$APP_UID\" \"\$ROOTFS/root/.claude.json\" 2>/dev/null || true\n" +
+            "fi\n" +
+            "\n" +
+            "CHROOT_BIN=\"\"\n" +
+            "for cand in /system/bin/chroot /sbin/chroot /vendor/bin/chroot; do\n" +
+            "  if [ -x \"\$cand\" ]; then CHROOT_BIN=\"\$cand\"; break; fi\n" +
+            "done\n" +
+            "if [ -z \"\$CHROOT_BIN\" ]; then\n" +
+            "  CHROOT_BIN=\"\$(command -v chroot 2>/dev/null || true)\"\n" +
+            "fi\n" +
+            "\n" +
+            "ENV_PATH=\"/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/system/bin:/system/xbin:/data/adb/ksu/bin:/data/adb/ap/bin\"\n" +
+            "if [ -n \"\$CHROOT_BIN\" ]; then\n" +
+            "  exec \"\$CHROOT_BIN\" \"\$ROOTFS\" /usr/bin/env -i \\\n" +
+            "    HOME=/root USER=root LOGNAME=root PATH=\"\$ENV_PATH\" \\\n" +
+            "    SHELL=/bin/bash LANG=C.UTF-8 TERM=xterm-256color TMPDIR=/tmp \\\n" +
+            "    IS_SANDBOX=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' \\\n" +
+            "    DISABLE_AUTOUPDATER=1 USE_BUILTIN_RIPGREP=0 \\\n" +
+            "    CCAPP_UID=\"\$APP_UID\" CCAPP_GID=\"\$APP_UID\" CCAPP_RUNTIME=chroot \\\n" +
+            "    /bin/sh -c 'cd /root && exec \"\$@\"' -- \"\$@\"\n" +
+            "else\n" +
+            "  exec toybox chroot \"\$ROOTFS\" /usr/bin/env -i \\\n" +
+            "    HOME=/root USER=root LOGNAME=root PATH=\"\$ENV_PATH\" \\\n" +
+            "    SHELL=/bin/bash LANG=C.UTF-8 TERM=xterm-256color TMPDIR=/tmp \\\n" +
+            "    IS_SANDBOX=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' \\\n" +
+            "    DISABLE_AUTOUPDATER=1 USE_BUILTIN_RIPGREP=0 \\\n" +
+            "    CCAPP_UID=\"\$APP_UID\" CCAPP_GID=\"\$APP_UID\" CCAPP_RUNTIME=chroot \\\n" +
+            "    /bin/sh -c 'cd /root && exec \"\$@\"' -- \"\$@\"\n" +
+            "fi\n"
+        if (replace(chrootExec, script)) chmod(chrootExec, 493) // 0755
     }
 
     /**
-     * rish in the userland, as in Termux: Android's app_process running Shizuku's rish dex, taken
-     * from the installed Shizuku (again only when Shizuku changes), with Android's environment.
+     * Convenience wrapper for scripts expecting `rish`: inside root chroot we already have real
+     * uid=0 and direct access to /system, /apex and /linkerconfig, so run via /system/bin/sh.
      */
     @Throws(IOException::class)
     private fun writeRish() {
         val dir = File(rootfs, "opt/ccapp")
-        val dex = File(dir, "rish_shizuku.dex")
-        try {
-            val ai = context.packageManager.getApplicationInfo(SHIZUKU, 0)
-            val stampFile = File(dir, "rish.stamp")
-            val stamp = ai.sourceDir + " " + File(ai.sourceDir).lastModified()
-            val old = if (stampFile.exists()) read(FileInputStream(stampFile)) else ""
-            if (stamp != old || !dex.exists()) {
-                ZipFile(ai.sourceDir).use { apk ->
-                    val e = apk.getEntry("assets/rish_shizuku.dex")
-                    if (e != null) {
-                        mkdirs(dir)
-                        dex.delete()
-                        apk.getInputStream(e).use { input -> FileOutputStream(dex).use { out -> copy(input, out) } }
-                        Os.chmod(dex.path, "400".toInt(8)) // Android 14+ loads only a dex nobody can write
-                        write(stampFile, stamp)
-                    }
-                }
-            }
-        } catch (e: PackageManager.NameNotFoundException) {
-            // no Shizuku: rish says so, and nothing else depends on it
-        } catch (e: ErrnoException) {
-            // its APK could not be read
-        } catch (e: IOException) {
-            // its APK could not be read
-        }
+        mkdirs(dir)
         val env = StringBuilder()
         for ((k, v) in System.getenv()) {
             if (k.startsWith("ANDROID_") || k.endsWith("CLASSPATH") || k == "EXTERNAL_STORAGE") {
                 env.append("export ").append(k).append("='").append(v.replace("'", "'\\''")).append("'\n")
             }
         }
-        write(File(dir, "android.env"), env.toString())
-        // Android's linker reads its namespaces from /linkerconfig, a directory proot may not
-        // bind (apps can read the file, not look at the directory): a copy, made at each boot.
-        val ld = File("/linkerconfig/ld.config.txt")
-        val copyLd = File(rootfs, "linkerconfig/ld.config.txt")
-        if (ld.canRead() && ld.length() != copyLd.length()) {
-            try {
-                FileInputStream(ld).use { input ->
-                    mkdirs(copyLd.parentFile)
-                    FileOutputStream(copyLd).use { out -> copy(input, out) }
-                }
-            } catch (ignored: IOException) {
-                // rish will say what it misses
-            }
-        }
-        val rish = File(rootfs, "usr/local/bin/rish")
-        write(rish, "#!/bin/sh\n" +
-            "dex=/opt/ccapp/rish_shizuku.dex\n" +
-            "[ -f \$dex ] || { echo 'rish: 没有安装 Shizuku' >&2; exit 1; }\n" +
+        replace(File(dir, "android.env"), env.toString())
+        installExecutable(File(rootfs, "usr/local/bin/rish"), "#!/bin/sh\n" +
             ". /opt/ccapp/android.env\n" +
-            "export RISH_APPLICATION_ID=" + context.packageName + "\n" +
-            "exec /system/bin/app_process -Djava.class.path=\$dex /system/bin --nice-name=rish " +
-            "rikka.shizuku.shell.ShizukuShellLoader \"\$@\"\n")
-        try {
-            Os.chmod(rish.path, "755".toInt(8))
-        } catch (e: ErrnoException) {
-            throw IOException(e)
-        }
+            "export PATH=\"/system/bin:/system/xbin:/vendor/bin:/data/adb/ksu/bin:/data/adb/ap/bin:\$PATH\"\n" +
+            "exec /system/bin/sh \"\$@\"\n")
     }
 
     /**
-     * Per-start files: DNS servers of the current network, hosts, and stand-ins for /proc files
-     * Android hides. Each is replaced whole: programs running meanwhile read them.
+     * Per-start files: chroot launcher, DNS servers of the current network, hosts, and rish.
+     * Each is replaced whole: programs running meanwhile read them.
      */
     @Throws(IOException::class)
     private fun prepare() {
@@ -514,9 +398,8 @@ class Userland(context: Context) {
     @Throws(IOException::class)
     private fun prepareFiles() {
         mkdirs(tmp)
+        writeChrootExec()
         writeRish()
-        prepareMounts()
-        writeNativeScript()
         val dns = LinkedHashSet<String>()
         try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -531,132 +414,6 @@ class Userland(context: Context) {
         for (d in dns) if (!d.contains("%")) resolv.append("nameserver ").append(d).append('\n')
         replace(File(rootfs, "etc/resolv.conf"), resolv.toString())
         replace(File(rootfs, "etc/hosts"), "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n")
-        val procs = File(base, "proc")
-        mkdirs(procs)
-        val cpus = Runtime.getRuntime().availableProcessors()
-        val stat = StringBuilder("cpu  1000 0 1000 100000 0 0 0 0 0 0\n")
-        for (i in 0 until cpus) stat.append("cpu").append(i).append(" 100 0 100 10000 0 0 0 0 0 0\n")
-        stat.append("intr 0\nctxt 0\nbtime 0\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n")
-        replace(File(procs, "stat"), stat.toString())
-        replace(File(procs, "loadavg"), "0.10 0.10 0.10 1/100 1\n")
-        val up = SystemClock.elapsedRealtime() / 1000
-        replace(File(procs, "uptime"), "$up.00 $up.00\n")
-        replace(File(procs, "version"), "Linux version " + System.getProperty("os.version") + " (android)\n")
-        replace(File(procs, "vmstat"), "nr_free_pages 100000\n")
-    }
-
-    /**
-     * The folders a native chroot mounts over (Android's own directories, storage), and a passwd
-     * and group entry for the app's uid, which the userland otherwise does not know.
-     */
-    @Throws(IOException::class)
-    private fun prepareMounts() {
-        for (d in MOUNT_DIRS) mkdirs(File(rootfs, d))
-        val uid = Os.getuid()
-        val gid = Os.getgid()
-        val passwd = File(rootfs, "etc/passwd")
-        val users = try {
-            read(FileInputStream(passwd))
-        } catch (e: IOException) {
-            ""
-        }
-        if (users.isNotEmpty() && users.lineSequence().none { it.split(':').getOrNull(2) == uid.toString() }) {
-            replace(passwd, (if (users.endsWith("\n")) users else users + "\n") + "ccapp:x:$uid:$gid:Claude Code:/root:/bin/bash\n")
-        }
-        val group = File(rootfs, "etc/group")
-        val groups = try {
-            read(FileInputStream(group))
-        } catch (e: IOException) {
-            ""
-        }
-        if (groups.isNotEmpty() && groups.lineSequence().none { it.split(':').getOrNull(2) == gid.toString() }) {
-            replace(group, (if (groups.endsWith("\n")) groups else groups + "\n") + "ccapp:x:$gid:\n")
-        }
-    }
-
-    /**
-     * Writes the script the root shell runs: a private mount namespace (when unshare works), the
-     * Android side mounted in (/proc, /sys, /dev, /system and the rest, storage), then the chroot
-     * and the command as root -- the phone's root is the point. A keeper beside it gives what the
-     * userland writes back to this app's uid (transcripts, settings: the app reads them), and ends
-     * the command when the app does, since the app cannot signal a process of root's. Generated
-     * before each start: the uid and whether storage is shared may have changed.
-     */
-    private fun writeNativeScript() {
-        val uid = Os.getuid()
-        val gid = Os.getgid()
-        val appPid = android.os.Process.myPid()
-        val sb = StringBuilder()
-        sb.append("#!/system/bin/sh\n")
-        sb.append("# Written by ClaudeCode-Android: the userland as a native chroot (the phone is rooted).\n")
-        sb.append("R=").append(shQuote(rootfs.path)).append('\n')
-        sb.append("PATH=/system/bin:/system/xbin\n").append("export PATH\n")
-        sb.append("if [ \"\$CCAPP_NS\" != 1 ]; then\n")
-        sb.append("  if /system/bin/toybox unshare -m /system/bin/toybox true 2>/dev/null; then\n")
-        sb.append("    CCAPP_NS=1; export CCAPP_NS\n")
-        sb.append("    exec /system/bin/toybox unshare -m /system/bin/sh \"\$0\" \"\$@\"\n")
-        sb.append("  fi\n")
-        sb.append("fi\n")
-        sb.append("T=/system/bin/toybox\n")
-        // The app's own mount namespace is a slave of init's (mountinfo: master:), so mounts
-        // made here go no further even when unshare is not available.
-        sb.append("\$T mount --bind /proc \"\$R/proc\" || { echo 'ccapp: cannot mount /proc' >&2; exit 1; }\n")
-        sb.append("\$T mount --bind /sys \"\$R/sys\" 2>/dev/null\n")
-        sb.append("\$T mount --bind /dev \"\$R/dev\" || { echo 'ccapp: cannot mount /dev' >&2; exit 1; }\n")
-        sb.append("[ -d /dev/pts ] && \$T mount --bind /dev/pts \"\$R/dev/pts\" 2>/dev/null\n")
-        sb.append("if [ \"\$CCAPP_NS\" = 1 ]; then\n")
-        sb.append("  mkdir -p /dev/shm 2>/dev/null\n")
-        sb.append("  \$T mount -t tmpfs tmpfs \"\$R/dev/shm\" 2>/dev/null\n")
-        sb.append("  chmod 1777 \"\$R/dev/shm\" 2>/dev/null\n")
-        sb.append("fi\n")
-        for (d in ANDROID_DIRS) {
-            val name = d.substring(1)
-            sb.append("[ -d ").append(d).append(" ] && { \$T mount --rbind ").append(d).append(" \"\$R/").append(name)
-                .append("\" 2>/dev/null || \$T mount --bind ").append(d).append(" \"\$R/").append(name).append("\" 2>/dev/null; }\n")
-        }
-        if (storage() != null) {
-            sb.append("[ -d /sdcard ] && \$T mount --bind /sdcard \"\$R/sdcard\" 2>/dev/null\n")
-            sb.append("[ -d /storage ] && { \$T mount --rbind /storage \"\$R/storage\" 2>/dev/null || \$T mount --bind /storage \"\$R/storage\" 2>/dev/null; }\n")
-        }
-        sb.append("cd \"\$R/root\" || cd \"\$R\" || exit 1\n")
-        // Root writes as root: give its files back to the app's uid, and stop the command when
-        // this app does (the app cannot send a signal to a process of root's).
-        sb.append("main=\$\$\n")
-        sb.append("( while kill -0 \"\$main\" 2>/dev/null && kill -0 ").append(appPid).append(" 2>/dev/null; do\n")
-        // Everything under the home the app may read or write (transcripts, settings, skills,
-        // its state, the conversation folders), wherever a conversation runs; root's own keys
-        // and secrets stay root's, since ssh and gpg refuse ones someone else owns.
-        sb.append("    /system/bin/toybox chown -R ").append(uid).append(':').append(gid).append(" \"\$R/root\" 2>/dev/null\n")
-        sb.append("    /system/bin/toybox chown -R 0:0 \"\$R/root/.ssh\" \"\$R/root/.gnupg\" 2>/dev/null\n")
-        sb.append("    sleep 1\n")
-        sb.append("  done\n")
-        sb.append("  kill -0 \"\$main\" 2>/dev/null && { kill -TERM \"\$main\" 2>/dev/null; sleep 3; kill -0 \"\$main\" 2>/dev/null && kill -KILL \"\$main\" 2>/dev/null; }\n")
-        sb.append(") &\n")
-        sb.append("exec /system/bin/toybox chroot \"\$R\" /usr/bin/env -i")
-        for (kv in CHROOT_ENV) sb.append(' ').append(shQuote(kv))
-        sb.append(' ').append(shQuote("CCAPP_UID=$uid"))
-        sb.append(' ').append(shQuote("CCAPP_GID=$gid"))
-        sb.append(' ').append(shQuote("CCAPP_APP_PID=$appPid"))
-        sb.append(" \"\$@\"\n")
-        replace(nativeScript, sb.toString())
-        try {
-            Os.chmod(nativeScript.path, 448) // 0700
-        } catch (ignored: ErrnoException) {
-            // readable by its owner anyway
-        }
-    }
-
-    /** A word as the root shell's sh reads it back. */
-    private fun shQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
-
-    /** A line for the run log (what root was, or was not, given), appended on the calling thread. */
-    private fun appendLog(text: String) {
-        try {
-            val stamp = SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(Date())
-            FileOutputStream(log, true).use { it.write(("[app] $stamp $text\n").toByteArray()) }
-        } catch (ignored: IOException) {
-            // no log
-        }
     }
 
     @Throws(IOException::class)
@@ -664,58 +421,132 @@ class Userland(context: Context) {
         replace(File(rootfs, "opt/ccapp/bridge.py"), read(context.assets.open("bridge.py")))
     }
 
-    /** A file inside the userland, by its path there. */
-    fun file(path: String): File = File(rootfs, if (path.startsWith("/")) path.substring(1) else path)
-
-    /** The running bridge's pid (it writes it), or 0: none, or a process that got its pid since. */
-    fun bridgePid(): Int = try {
-        val pid = read(FileInputStream(file("$HOME/.ccapp/bridge.pid"))).trim().toInt()
-        val cmd = try {
-            read(FileInputStream("/proc/$pid/cmdline"))
-        } catch (e: IOException) {
-            null // a process of root's is hidden from this app's: ask the kernel instead
-        }
-        when {
-            cmd != null -> if (cmd.contains("bridge.py")) pid else 0
-            else -> try {
-                Os.kill(pid, 0)
-                pid
-            } catch (e: ErrnoException) {
-                // EPERM/EACCES: there, but not this app's to signal (root's).
-                if (e.errno == OsConstants.EPERM || e.errno == OsConstants.EACCES) pid else 0
+    /** A file inside the userland, by its path there (including bind-mounted /sdcard and /storage). */
+    fun file(path: String?): File {
+        if (path == null) return rootfs
+        if (path == "/sdcard" || path.startsWith("/sdcard/")) {
+            val ext = Environment.getExternalStorageDirectory()
+            if (ext != null) {
+                val rel = if (path.length > 8) path.substring(8) else ""
+                return if (rel.isEmpty()) ext else File(ext, rel)
             }
         }
+        if (path == "/storage" || path.startsWith("/storage/")) {
+            return File(path)
+        }
+        val f = File(rootfs, if (path.startsWith("/")) path.substring(1) else path)
+        try {
+            val basePath = rootfs.canonicalPath
+            val resolved = f.canonicalPath
+            if (resolved != basePath && !resolved.startsWith(basePath + File.separator)) return rootfs
+        } catch (ignored: IOException) {
+            if (path.contains("..")) return rootfs
+        }
+        return f
+    }
+
+    private fun readBridgePid(): Int = try {
+        val pid = read(FileInputStream(file("$HOME/.ccapp/bridge.pid"))).trim().toInt()
+        if (pid > 0) pid else 0
     } catch (e: IOException) {
         0
     } catch (e: NumberFormatException) {
         0
     }
 
+    /** The running bridge's pid (it writes it), or 0: none, or a process that got its pid since. */
+    fun bridgePid(): Int {
+        val pid = readBridgePid()
+        if (pid <= 0) return 0
+        // Under root chroot the bridge runs as uid=0, so app uid cannot read /proc/<pid>/cmdline directly.
+        val out = suCapture("grep -a -q bridge.py /proc/$pid/cmdline 2>/dev/null && echo ok", 3)
+        if (out != null && out.contains("ok")) return pid
+        return try {
+            val cmd = read(FileInputStream("/proc/$pid/cmdline"))
+            if (cmd.contains("bridge.py")) pid else 0
+        } catch (e: IOException) {
+            0
+        }
+    }
+
+    /**
+     * Stops the running bridge process (if bridge.pid still belongs to bridge.py) in one su call,
+     * returning its pid or 0 when none was running. When waitForExit is true, waits up to 6 s for
+     * SIGTERM before escalating to SIGKILL and waiting up to 2 s.
+     */
+    fun stopBridge(waitForExit: Boolean): Int {
+        val pid = readBridgePid()
+        if (pid <= 0) return 0
+        val check = "grep -a -q bridge.py /proc/$pid/cmdline 2>/dev/null"
+        var script = "$check || exit 0; echo running; kill -15 $pid 2>/dev/null || exit 0"
+        if (waitForExit) {
+            script += "; i=0; while [ \$i -lt 60 ]; do $check || exit 0; sleep 0.1; i=\$((i+1)); done; " +
+                "kill -9 $pid 2>/dev/null || true; " +
+                "i=0; while [ \$i -lt 20 ]; do $check || exit 0; sleep 0.1; i=\$((i+1)); done"
+        }
+        val out = suCapture(script, if (waitForExit) 12 else 4)
+        return if (out != null && out.contains("running")) pid else 0
+    }
+
+    /** Sends a POSIX signal to the running root bridge process. */
+    fun signalBridge(pid: Int, sig: Int) {
+        if (pid <= 0) return
+        suCapture("kill -$sig $pid 2>/dev/null || true", 3)
+    }
+
     companion object {
         const val HOME = "/root"
-        private val PROOT_FILES = arrayOf("proot", "loader", "libtalloc.so.2", "libandroid-shmem.so")
-        /** Where a rooted phone's su usually is; /system/bin/su is KernelSU's, made by its hook. */
-        private val SU_PATHS = arrayOf("/system/bin/su", "/system/xbin/su", "/sbin/su", "/su/bin/su",
-            "/debug_ramdisk/su", "/data/adb/ksu/bin/su", "/data/adb/magisk/su", "/data/adb/ap/bin/su")
-        private val ANDROID_DIRS = arrayOf("/system", "/apex", "/vendor", "/product", "/system_ext", "/odm", "/data")
-        /** Folders inside the userland that mounts go over (made before each chroot). */
-        private val MOUNT_DIRS = arrayOf("proc", "sys", "dev", "dev/pts", "tmp", "sdcard", "storage",
-            "system", "apex", "vendor", "product", "system_ext", "odm", "data", "linkerconfig", "opt/ccapp")
-        /** What the chroot runs with: the same as under proot. */
-        private val CHROOT_ENV = arrayOf(
-            "HOME=/root", "USER=root", "PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
-            "SHELL=/bin/bash", "LANG=C.UTF-8", "TERM=xterm-256color", "TMPDIR=/tmp",
-            // Root in the userland: IS_SANDBOX lets Claude Code skip permission prompts as root.
-            "IS_SANDBOX=1",
-            // The conversation folders are the app's uid's (the keeper); git run as root would
-            // call them someone else's.
-            "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*",
-            // Claude Code changes only when claude-update is run.
-            "DISABLE_AUTOUPDATER=1", "USE_BUILTIN_RIPGREP=0")
-        /** Shizuku's app: its APK carries the dex rish runs. */
-        private const val SHIZUKU = "moe.shizuku.privileged.api"
+        private const val CHROOT_EXEC = "chroot-exec.sh"
+        private const val HOST_PATH = "/system/bin:/system/xbin:/vendor/bin:/sbin:/debug_ramdisk:/data/adb/ksu/bin:/data/adb/ap/bin"
         /** One at a time: the bridge's start and the terminal's may run together. */
         private val PREPARING = Any()
+
+        /** Quotes a single argument for POSIX sh. */
+        @JvmStatic
+        fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
+
+        /** Runs a short command as real root via su; returns stdout or null on error/timeout. */
+        @JvmStatic
+        fun suCapture(script: String, timeoutSec: Int): String? {
+            var p: Process? = null
+            return try {
+                val pb = ProcessBuilder("/system/bin/sh", "-c", "exec su -c " + shellQuote(script))
+                pb.environment()["PATH"] = HOST_PATH
+                pb.redirectErrorStream(true)
+                val proc = pb.start()
+                p = proc
+                val out = ByteArrayOutputStream()
+                val reader = Thread({
+                    try {
+                        proc.inputStream.use { input -> copy(input, out) }
+                    } catch (ignored: IOException) {
+                        // process ended
+                    }
+                }, "su-capture")
+                reader.isDaemon = true
+                reader.start()
+                if (!proc.waitFor(timeoutSec.toLong(), TimeUnit.SECONDS)) {
+                    proc.destroyForcibly()
+                    return null
+                }
+                reader.join(1000)
+                if (proc.exitValue() == 0) out.toString("UTF-8") else null
+            } catch (e: IOException) {
+                null
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                null
+            } finally {
+                if (p != null && p.isAlive) p.destroyForcibly()
+            }
+        }
+
+        /** True when su grants real uid=0 root to this app. */
+        @JvmStatic
+        fun hasRoot(): Boolean {
+            val out = suCapture("id -u", 5)
+            return out != null && "0" == out.trim()
+        }
 
         /** Downloads what the file lacks; true when it is all there. */
         @Throws(IOException::class)
@@ -842,15 +673,16 @@ class Userland(context: Context) {
                         } catch (e: ErrnoException) {
                             throw IOException("symlink " + name + ": " + e.message)
                         }
-                        val made = target.path
-                        inside.removeIf { d -> d == made || d.startsWith("$made/") }
+                        inside.clear()
                     }
                     '1' -> {
                         // Hard links become copies (the archive is made without them anyway), of a file inside.
-                        val from = if (link.startsWith("./")) link.substring(2) else link
+                        var from = link
+                        while (from.startsWith("./")) from = from.substring(2)
                         val source = File(into, from)
                         if (relative(from) && within(source, root, inside)) {
                             remove(target)
+                            mkdirs(target.parentFile)
                             FileInputStream(source).use { src -> FileOutputStream(target).use { out -> copy(src, out) } }
                             chmod(target, perm)
                         }
@@ -878,17 +710,20 @@ class Userland(context: Context) {
             }
         }
 
-        /** A path in the archive that stays where it is put: not absolute, no "..". */
-        private fun relative(name: String): Boolean =
-            name.isNotEmpty() && !name.startsWith("/") && name.split("/").none { it == ".." }
+        /** A path in the archive that stays where it is put: not absolute, no ".", "..", or empty segments. */
+        private fun relative(name: String): Boolean {
+            if (name.isEmpty() || name.startsWith("/")) return false
+            for (part in name.split("/")) if (part.isEmpty() || part == "." || part == "..") return false
+            return true
+        }
 
-        /** f, with every link on its way followed, is in root; folders found inside are remembered. */
+        /** f, with every link on its way followed, is in root; real folders found inside are remembered. */
         @Throws(IOException::class)
         private fun within(f: File, root: String, inside: MutableSet<String>): Boolean {
             if (inside.contains(f.path)) return true
             val real = f.canonicalPath
             val isIn = real == root || real.startsWith("$root/")
-            if (isIn && f.isDirectory) inside.add(f.path)
+            if (isIn && f.isDirectory && !Files.isSymbolicLink(f.toPath())) inside.add(f.path)
             return isIn
         }
 
@@ -1018,16 +853,43 @@ class Userland(context: Context) {
             }
         }
 
-        /** Phone storage, shared into the userland as /sdcard once the app may read it. */
-        private fun storage(): File? = Environment.getExternalStorageDirectory()?.takeIf { it.canRead() }
+        /** Atomically installs an executable script, skipping disk writes when already identical. */
+        @Throws(IOException::class)
+        private fun installExecutable(dest: File, text: String) {
+            if (!Files.isSymbolicLink(dest.toPath()) && dest.isFile && dest.canExecute() && sameContent(dest, text)) {
+                return
+            }
+            val part = File(dest.path + ".part")
+            write(part, text)
+            try {
+                Os.chmod(part.path, 493) // 0755
+            } catch (e: ErrnoException) {
+                part.delete()
+                throw IOException(e)
+            }
+            if (!part.renameTo(dest)) {
+                part.delete()
+                throw IOException("could not move $part in")
+            }
+        }
 
-        private fun readable(f: File): Boolean = try {
-            FileInputStream(f).use { it.read() }
-            true
-        } catch (e: IOException) {
-            false
-        } catch (e: SecurityException) {
-            false
+        private fun sameContent(f: File, text: String): Boolean {
+            val want = text.toByteArray(Charsets.UTF_8)
+            if (f.length() != want.size.toLong()) return false
+            return try {
+                FileInputStream(f).use { input ->
+                    val buf = ByteArray(want.size)
+                    var off = 0
+                    while (off < buf.size) {
+                        val n = input.read(buf, off, buf.size - off)
+                        if (n < 0) return false
+                        off += n
+                    }
+                    input.read() < 0 && Arrays.equals(buf, want)
+                }
+            } catch (e: IOException) {
+                false
+            }
         }
 
         // ---- files ----
@@ -1036,7 +898,7 @@ class Userland(context: Context) {
         @Throws(IOException::class)
         fun write(f: File, text: String) {
             mkdirs(f.parentFile)
-            FileOutputStream(f).use { it.write(text.toByteArray()) }
+            FileOutputStream(f).use { it.write(text.toByteArray(Charsets.UTF_8)) }
         }
 
         @Throws(IOException::class)
@@ -1045,20 +907,23 @@ class Userland(context: Context) {
         /**
          * Writes a file others read meanwhile (Claude Code's settings): aside, then moved in, so it is
          * never seen half written. A symbolic link is written through, as it was.
+         * Returns true when the file was written, false when identical content was already present.
          */
         @JvmStatic
         @Throws(IOException::class)
-        fun replace(f: File, text: String) {
+        fun replace(f: File, text: String): Boolean {
             if (Files.isSymbolicLink(f.toPath())) {
                 write(f, text)
-                return
+                return true
             }
+            if (f.isFile && sameContent(f, text)) return false
             val part = File(f.path + ".part")
             write(part, text)
             if (!part.renameTo(f)) {
                 part.delete()
                 throw IOException("could not replace $f")
             }
+            return true
         }
 
         @JvmStatic

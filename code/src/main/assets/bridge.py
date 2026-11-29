@@ -1,7 +1,7 @@
 """Claude Code bridge for the Claude Code app.
 
-Runs inside the app's own Linux userland (Alpine, as a native chroot on a rooted phone or under
-proot otherwise, started by the app's foreground service) and lets the app talk to Claude Code: each conversation is a `claude -p` process in stream-json mode, kept
+Runs inside the app's own Linux userland (Alpine, run directly via native root kernel chroot,
+started by the app's foreground service) and lets the app talk to Claude Code: each conversation is a `claude -p` process in stream-json mode, kept
 alive between turns and resumed from its saved session when needed. Listens on a Unix socket in
 the app's own files (SOCKET_FILE): no other app can reach it, so requests need no token.
 
@@ -30,7 +30,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 72  # Bridge.VERSION in the app: an app update replaces an older running bridge
+VERSION = 73  # Bridge.VERSION in the app: an app update replaces an older running bridge
 HOME = os.path.expanduser('~')
 CLAUDE_DIR = os.path.join(HOME, '.claude')
 PROJECTS = os.path.join(CLAUDE_DIR, 'projects')
@@ -124,6 +124,7 @@ class Launch:
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(LAUNCH_FILE, 'w', encoding='utf-8') as f:
             json.dump(new, f, ensure_ascii=False, indent=1)
+        chown_app(LAUNCH_FILE)
         self.data = new
         self.gen += 1
 
@@ -1065,6 +1066,7 @@ def reaper():
         # Not while a turn runs or a claude was just started: it would slow them down.
         if not any(chat.running for chat in live) and time.time() - last_spawn > 10:
             spare.fill()
+        chown_claude_state()
 
 
 # ---- Saved sessions (Claude Code's own transcripts) ----
@@ -1128,6 +1130,7 @@ def save_summaries(paths):
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(SUMMARY_FILE + '.tmp', 'w', encoding='utf-8') as f:
             json.dump({'version': VERSION, 'sessions': cache}, f, ensure_ascii=False)
+        chown_app(SUMMARY_FILE + '.tmp')
         os.replace(SUMMARY_FILE + '.tmp', SUMMARY_FILE)
     except OSError:
         pass
@@ -1365,6 +1368,7 @@ def keep_title(key, session_id, title):
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(TITLES_FILE + '.tmp', 'w', encoding='utf-8') as f:
             json.dump(titles, f, ensure_ascii=False)
+        chown_app(TITLES_FILE + '.tmp')
         os.replace(TITLES_FILE + '.tmp', TITLES_FILE)
     hub.emit(key, 'title', {'session_id': session_id, 'title': title})
 
@@ -1820,6 +1824,7 @@ def find_claude_info():
             os.makedirs(STATE_DIR, exist_ok=True)
             with open(INFO_FILE, 'w', encoding='utf-8') as f:
                 json.dump({'stamp': stamp, 'version': version, 'choices': found}, f)
+            chown_app(INFO_FILE)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -2402,6 +2407,8 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             return self.reply(400, {'error': str(e)})
+        chown_app(folder)
+        chown_app(target)
         self.reply(200, {'ok': True, 'path': target})
 
     def mcp(self, data):
@@ -2574,8 +2581,11 @@ def replace_running_bridge():
                 os.kill(old, 0)
         except OSError:
             pass
-    with open(PID_FILE, 'w') as f:
+    part = '%s.%d.tmp' % (PID_FILE, os.getpid())
+    with open(part, 'w') as f:
         f.write(str(os.getpid()))
+    chown_app(part)
+    os.replace(part, PID_FILE)
 
 
 def log(text):
@@ -2591,20 +2601,58 @@ def log(text):
         pass
 
 
-def chown_app(path):
-    """Gives path to the app's uid. A native chroot runs as root, whose files (transcripts, the
-    socket) this app could not read or connect to; root keeps access whatever the owner."""
+def _app_ids():
     if os.geteuid() != 0:
-        return
+        return None
     try:
         uid = int(os.environ.get('CCAPP_UID', ''))
         gid = int(os.environ.get('CCAPP_GID', ''))
     except ValueError:
+        return None
+    return (uid, gid) if uid > 0 else None
+
+
+def chown_app(path):
+    """Gives path to the app's uid. A native chroot runs as root, whose files (transcripts, the
+    socket) this app could not read or connect to; root keeps access whatever the owner."""
+    ids = _app_ids()
+    if not ids:
         return
     try:
-        os.chown(path, uid, gid)
+        os.chown(path, ids[0], ids[1])
     except OSError:
         pass
+
+
+def chown_claude_state():
+    """Ensures ~/.claude, ~/.claude.json, ~/.ccapp and ~/work remain readable by the app UID."""
+    ids = _app_ids()
+    if not ids:
+        return
+    uid, gid = ids
+    for single in (os.path.join(HOME, '.claude.json'), DEFAULT_CWD):
+        try:
+            st = os.lstat(single)
+            if st.st_uid != uid or st.st_gid != gid:
+                os.chown(single, uid, gid)
+        except OSError:
+            pass
+    for root_dir in (CLAUDE_DIR, STATE_DIR):
+        try:
+            st = os.lstat(root_dir)
+            if st.st_uid != uid or st.st_gid != gid:
+                os.chown(root_dir, uid, gid)
+        except OSError:
+            continue
+        for dirpath, dirnames, filenames in os.walk(root_dir):
+            for name in dirnames + filenames:
+                p = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(p)
+                    if st.st_uid != uid or st.st_gid != gid:
+                        os.chown(p, uid, gid)
+                except OSError:
+                    pass
 
 
 def end(why):
@@ -2665,6 +2713,7 @@ def main():
     log('start pid %d version %d (%s)' % (os.getpid(), VERSION, args.reason or 'started by hand'))
     chown_app(LOG_FILE)  # and shows this, in the run log
     os.makedirs(DEFAULT_CWD, exist_ok=True)
+    chown_claude_state()
 
     signal.signal(signal.SIGTERM, stop_by_signal)
     signal.signal(signal.SIGINT, stop_by_signal)

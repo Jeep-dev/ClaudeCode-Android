@@ -301,7 +301,7 @@ class Bridge(context: Context, private val listener: Events) {
         }
     }
 
-    /** Waits at most 30 s for the bridge just started (proot and Python take a while on a phone). */
+    /** Waits at most 30 s for the bridge just started (chroot and Python take a while on a phone). */
     private fun waitUntilUp(): String {
         val end = System.currentTimeMillis() + 30_000
         while (System.currentTimeMillis() < end) {

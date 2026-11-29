@@ -114,7 +114,7 @@ class AppPage(app: MainActivity) : Part(app) {
                 else if (asked) toast(when (state) {
                     KeepAlive.ON -> "后台保活已经开着"
                     KeepAlive.OFF -> "没能开启后台保活"
-                    else -> "rish 没有运行：请确认 Shizuku 在运行并已授权本应用"
+                    else -> "未获得 Root 权限：请在 KernelSU / SukiSU / Magisk 中授权本应用"
                 })
                 refresh("keep")
             }
@@ -132,7 +132,7 @@ class AppPage(app: MainActivity) : Part(app) {
             keepAlive == UNKNOWN -> "未检查"
             keepAlive == KeepAlive.ON || keepAlive == KeepAlive.SET -> "已开启"
             keepAlive == KeepAlive.OFF -> "没能开启，点此重试"
-            else -> "需要 Shizuku，点此重试"
+            else -> "需要 Root 权限，点此重试"
         }
         val keep = app.settings.card(box)
         if (!storage) sheets.option(keep, R.drawable.ic_folder, "允许访问存储", null, false) { app.requestStorage() }

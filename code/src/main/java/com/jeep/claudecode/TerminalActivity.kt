@@ -69,10 +69,10 @@ class TerminalActivity : Activity(), TerminalSessionClient, TerminalViewClient {
             attach()
             return
         }
-        // Getting the userland ready writes files (and may copy Shizuku's dex): not on the main thread.
+        // Getting the userland ready writes files: not on the main thread.
         Thread({
             val cmd = try {
-                userland.command("/bin/bash", "-l")
+                userland.command(true, "/bin/bash", "-l")
             } catch (e: IOException) {
                 runOnUiThread {
                     Toast.makeText(this, "启动终端失败：" + e.message, Toast.LENGTH_LONG).show()
