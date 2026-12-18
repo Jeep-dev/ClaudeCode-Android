@@ -1,6 +1,6 @@
 #!/bin/sh
-# Termux's proot for aarch64 (with its loader and libraries), which the app runs the Alpine
-# userland under. usage: fetch-proot.sh <out dir>
+# Termux's proot for aarch64 (with its loader and libraries), kept for legacy/proot setups
+# running the Debian userland. usage: fetch-proot.sh <out dir>
 set -eu
 OUT=$(realpath "$1")
 REPO=https://packages.termux.dev/apt/termux-main

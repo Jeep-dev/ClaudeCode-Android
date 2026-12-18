@@ -1,6 +1,6 @@
 """Claude Code bridge for the Claude Code app.
 
-Runs inside the app's own Linux userland (Alpine, run directly via native root kernel chroot,
+Runs inside the app's own Linux userland (Debian, run directly via native root kernel chroot,
 started by the app's foreground service) and lets the app talk to Claude Code: each conversation is a `claude -p` process in stream-json mode, kept
 alive between turns and resumed from its saved session when needed. Listens on a Unix socket in
 the app's own files (SOCKET_FILE): no other app can reach it, so requests need no token.
@@ -30,7 +30,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 73  # Bridge.VERSION in the app: an app update replaces an older running bridge
+VERSION = 74  # Bridge.VERSION in the app: an app update replaces an older running bridge
 HOME = os.path.expanduser('~')
 CLAUDE_DIR = os.path.join(HOME, '.claude')
 PROJECTS = os.path.join(CLAUDE_DIR, 'projects')
@@ -2625,12 +2625,12 @@ def chown_app(path):
 
 
 def chown_claude_state():
-    """Ensures ~/.claude, ~/.claude.json, ~/.ccapp and ~/work remain readable by the app UID."""
+    """Ensures /root, ~/.claude, ~/.claude.json, ~/.ccapp and ~/work remain readable by the app UID."""
     ids = _app_ids()
     if not ids:
         return
     uid, gid = ids
-    for single in (os.path.join(HOME, '.claude.json'), DEFAULT_CWD):
+    for single in (HOME, os.path.join(HOME, '.claude.json'), DEFAULT_CWD):
         try:
             st = os.lstat(single)
             if st.st_uid != uid or st.st_gid != gid:

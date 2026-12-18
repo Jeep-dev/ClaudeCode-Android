@@ -36,7 +36,7 @@ import kotlin.math.min
 import org.tukaani.xz.XZInputStream
 
 /**
- * The Linux userland Claude Code runs in, inside this app: Alpine (with Claude Code, Python and
+ * The Linux userland Claude Code runs in, inside this app: Debian (with Claude Code, Python and
  * git) run directly in the phone's Linux kernel via root chroot (no proot / ptrace); Claude Code
  * itself is downloaded into it by claude-update. Built by scripts in code/runtime in CI; the userland
  * (rootfs.tar.xz) is downloaded from where CI published it (assets/runtime/rootfs.url), once per
@@ -152,6 +152,13 @@ class Userland(context: Context) {
         if (!inApk) fetch(read(assets.open("runtime/rootfs.url")).trim(), read(assets.open("runtime/rootfs.sha256")).trim(), download, status)
         mkdirs(tmp)
         marker().delete()
+        if (rootfs.isDirectory) {
+            // Existing rootfs OS directories can contain uid=0 files created inside chroot
+            // (apk/apt) or non-symlink /bin,/lib from Alpine that the app UID cannot overwrite
+            // directly; clean OS directories first while preserving user data (/root, /home, /tmp).
+            status("清理旧运行环境…")
+            cleanOsDirs()
+        }
         val total = if (inApk) assetLength(assets, "runtime/rootfs.tar.xz") else download.length()
         val source = if (inApk) assets.open("runtime/rootfs.tar.xz", AssetManager.ACCESS_STREAMING) else FileInputStream(download)
         val raw = object : FilterInputStream(source) {
@@ -173,9 +180,26 @@ class Userland(context: Context) {
         }
         BufferedInputStream(XZInputStream(BufferedInputStream(raw, 1 shl 16)), 1 shl 16).use { untar(it, rootfs) }
         download.delete()
-        mkdirs(File(rootfs, "root/work"))
-        mkdirs(File(rootfs, "opt/ccapp"))
+        ensureDir(File(rootfs, "root/work"))
+        ensureDir(File(rootfs, "opt/ccapp"))
         FileOutputStream(marker()).use { it.write(id.toByteArray()) }
+    }
+
+    @Throws(IOException::class)
+    private fun cleanOsDirs() {
+        val root = rootfs.canonicalPath
+        val uid = android.os.Process.myUid()
+        val sb = StringBuilder()
+        sb.append("ROOTFS=").append(shellQuote(root)).append('\n')
+        sb.append("rm -f \"\$ROOTFS/.ccapp-runtime\"\n")
+        sb.append("for d in bin sbin lib lib64 usr etc var opt run boot media mnt srv; do\n")
+        sb.append("  rm -rf \"\$ROOTFS/\$d\"\n")
+        sb.append("done\n")
+        sb.append("chown ").append(uid).append(':').append(uid).append(" \"\$ROOTFS\" 2>/dev/null || true\n")
+        sb.append("[ -d \"\$ROOTFS/root\" ] && chown ").append(uid).append(':').append(uid).append(" \"\$ROOTFS/root\" 2>/dev/null || true\n")
+        if (suCapture(sb.toString(), 30) == null) {
+            throw IOException("清理旧运行环境失败：请授予 Root 权限")
+        }
     }
 
     /**
@@ -250,7 +274,7 @@ class Userland(context: Context) {
     /**
      * Writes the host helper script that enters an isolated mount namespace (unshare -m),
      * bind-mounts Linux virtual filesystems and Android host directories with real root
-     * permissions, and execs into the Alpine rootfs via kernel chroot.
+     * permissions, and execs into the Debian rootfs via kernel chroot.
      */
     @Throws(IOException::class)
     private fun writeChrootExec() {
@@ -274,21 +298,29 @@ class Userland(context: Context) {
             "fi\n" +
             "\n" +
             "# Fail-closed mount namespace isolation: Android's /data is a shared mount group,\n" +
-            "# and toybox's mount does NOT recursively apply rslave/rprivate. Use Alpine's musl\n" +
-            "# busybox (or KSU busybox) to execute real MS_REC|MS_SLAVE + MS_REC|MS_PRIVATE\n" +
+            "# and toybox's mount does NOT recursively apply rslave/rprivate. Use static busybox\n" +
+            "# (or KSU/APatch/Magisk busybox, or legacy musl busybox) for real MS_REC|MS_SLAVE + MS_REC|MS_PRIVATE\n" +
             "# before creating any bind mounts under \$ROOTFS.\n" +
-            "LD=\"\$ROOTFS/lib/ld-musl-aarch64.so.1\"\n" +
-            "[ -x \"\$LD\" ] || LD=\"\$ROOTFS/lib/ld-musl-x86_64.so.1\"\n" +
-            "BB=\"\$ROOTFS/bin/busybox\"\n" +
-            "if [ -x \"\$LD\" ] && [ -x \"\$BB\" ]; then\n" +
-            "  \"\$LD\" \"\$BB\" mount --make-rslave /\n" +
-            "  \"\$LD\" \"\$BB\" mount --make-rprivate /\n" +
-            "elif [ -x /data/adb/ksu/bin/busybox ]; then\n" +
-            "  /data/adb/ksu/bin/busybox mount --make-rslave /\n" +
-            "  /data/adb/ksu/bin/busybox mount --make-rprivate /\n" +
+            "BB=\"\"\n" +
+            "for cand in \"\$ROOTFS/usr/bin/busybox\" \"\$ROOTFS/bin/busybox\" /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do\n" +
+            "  if [ -x \"\$cand\" ] && \"\$cand\" true 2>/dev/null; then\n" +
+            "    BB=\"\$cand\"\n" +
+            "    break\n" +
+            "  fi\n" +
+            "done\n" +
+            "if [ -n \"\$BB\" ]; then\n" +
+            "  \"\$BB\" mount --make-rslave /\n" +
+            "  \"\$BB\" mount --make-rprivate /\n" +
             "else\n" +
-            "  echo 'chroot-exec: no busybox available for recursive mount isolation' >&2\n" +
-            "  exit 1\n" +
+            "  LD=\"\$ROOTFS/lib/ld-musl-aarch64.so.1\"\n" +
+            "  [ -x \"\$LD\" ] || LD=\"\$ROOTFS/lib/ld-musl-x86_64.so.1\"\n" +
+            "  if [ -x \"\$LD\" ] && [ -x \"\$ROOTFS/bin/busybox\" ]; then\n" +
+            "    \"\$LD\" \"\$ROOTFS/bin/busybox\" mount --make-rslave /\n" +
+            "    \"\$LD\" \"\$ROOTFS/bin/busybox\" mount --make-rprivate /\n" +
+            "  else\n" +
+            "    echo 'chroot-exec: no busybox available for recursive mount isolation' >&2\n" +
+            "    exit 1\n" +
+            "  fi\n" +
             "fi\n" +
             "\n" +
             "bind_dir() {\n" +
@@ -333,8 +365,15 @@ class Userland(context: Context) {
             "mkdir -p \"\$ROOTFS/root/.ccapp\" \"\$ROOTFS/root/.claude\" \"\$ROOTFS/root/work\" \"\$ROOTFS/tmp\" 2>/dev/null || true\n" +
             "chmod 1777 \"\$ROOTFS/tmp\" 2>/dev/null || true\n" +
             "if [ -n \"\$APP_UID\" ] && [ \"\$APP_UID\" != \"0\" ]; then\n" +
-            "  chown \"\$APP_UID:\$APP_UID\" \"\$ROOTFS/root/.ccapp\" \"\$ROOTFS/root/.claude\" 2>/dev/null || true\n" +
+            "  chown \"\$APP_UID:\$APP_UID\" \"\$ROOTFS/root\" \"\$ROOTFS/root/.ccapp\" \"\$ROOTFS/root/.claude\" 2>/dev/null || true\n" +
             "  [ -e \"\$ROOTFS/root/.claude.json\" ] && chown \"\$APP_UID:\$APP_UID\" \"\$ROOTFS/root/.claude.json\" 2>/dev/null || true\n" +
+            "  for p in \"\$ROOTFS/etc\" \"\$ROOTFS/etc/resolv.conf\" \"\$ROOTFS/etc/hosts\" \"\$ROOTFS/opt/ccapp\" \"\$ROOTFS/usr/local/bin\"; do\n" +
+            "    [ -e \"\$p\" ] && chown \"\$APP_UID:\$APP_UID\" \"\$p\" 2>/dev/null || true\n" +
+            "  done\n" +
+            "fi\n" +
+            "if [ ! -e \"\$ROOTFS/etc/tmpfiles.d/provision.conf\" ] && [ ! -L \"\$ROOTFS/etc/tmpfiles.d/provision.conf\" ]; then\n" +
+            "  mkdir -p \"\$ROOTFS/etc/tmpfiles.d\" 2>/dev/null || true\n" +
+            "  ln -sf /dev/null \"\$ROOTFS/etc/tmpfiles.d/provision.conf\" 2>/dev/null || true\n" +
             "fi\n" +
             "\n" +
             "CHROOT_BIN=\"\"\n" +
@@ -373,7 +412,7 @@ class Userland(context: Context) {
     @Throws(IOException::class)
     private fun writeRish() {
         val dir = File(rootfs, "opt/ccapp")
-        mkdirs(dir)
+        ensureDir(dir)
         val env = StringBuilder()
         for ((k, v) in System.getenv()) {
             if (k.startsWith("ANDROID_") || k.endsWith("CLASSPATH") || k == "EXTERNAL_STORAGE") {
@@ -622,12 +661,13 @@ class Userland(context: Context) {
             val root = into.canonicalPath
             // Folders checked to be inside (a symbolic link made later may lead out: checked again).
             val inside = HashSet<String>()
+            val restrictedDirs = LinkedHashMap<File, Int>()
             val header = ByteArray(512)
             var longName: String? = null
             var longLink: String? = null
             while (true) {
-                if (!readFully(input, header)) return
-                if (header[0].toInt() == 0) return // end of archive
+                if (!readFully(input, header)) break
+                if (header[0].toInt() == 0) break // end of archive
                 var name = field(header, 0, 100)
                 val prefix = field(header, 345, 155)
                 if (prefix.isNotEmpty()) name = "$prefix/$name"
@@ -664,10 +704,17 @@ class Userland(context: Context) {
                             remove(target)
                             mkdirs(target)
                         }
-                        chmod(target, perm)
+                        chmod(target, perm or 448) // perm | 0700 while extracting children
+                        if ((perm and 448) != 448) restrictedDirs[target] = perm
+                        else restrictedDirs.remove(target)
                     }
                     '2' -> {
-                        remove(target)
+                        if (isRealDir(target)) {
+                            delete(target)
+                            inside.clear()
+                        } else {
+                            remove(target)
+                        }
                         mkdirs(target.parentFile)
                         try {
                             Os.symlink(link, target.path)
@@ -682,14 +729,24 @@ class Userland(context: Context) {
                         while (from.startsWith("./")) from = from.substring(2)
                         val source = File(into, from)
                         if (relative(from) && within(source, root, inside)) {
-                            remove(target)
+                            if (isRealDir(target)) {
+                                delete(target)
+                                inside.clear()
+                            } else {
+                                remove(target)
+                            }
                             mkdirs(target.parentFile)
                             FileInputStream(source).use { src -> FileOutputStream(target).use { out -> copy(src, out) } }
                             chmod(target, perm)
                         }
                     }
                     '0', '\u0000', '7' -> {
-                        remove(target) // never write into a running binary or through an old symlink
+                        if (isRealDir(target)) {
+                            delete(target)
+                            inside.clear()
+                        } else {
+                            remove(target) // never write into a running binary or through an old symlink
+                        }
                         mkdirs(target.parentFile)
                         FileOutputStream(target).use { out ->
                             val buf = ByteArray(1 shl 16)
@@ -708,6 +765,11 @@ class Userland(context: Context) {
                     else -> {} // devices and fifos: not needed
                 }
                 skip(input, (size + 511) / 512 * 512)
+            }
+            if (restrictedDirs.isNotEmpty()) {
+                restrictedDirs.entries.sortedByDescending { it.key.path.length }.forEach { (dir, mode) ->
+                    chmod(dir, mode)
+                }
             }
         }
 
@@ -811,6 +873,41 @@ class Userland(context: Context) {
             }
         }
 
+        private fun isRealDir(f: File): Boolean = try {
+            val mode = Os.lstat(f.path).st_mode
+            OsConstants.S_ISDIR(mode) && !OsConstants.S_ISLNK(mode)
+        } catch (e: ErrnoException) {
+            false
+        }
+
+        private fun existsNoFollow(f: File?): Boolean {
+            if (f == null) return false
+            return try {
+                Os.lstat(f.path)
+                true
+            } catch (e: ErrnoException) {
+                false
+            }
+        }
+
+        private fun isSafeAppDataPath(f: File?): Boolean {
+            if (f == null) return false
+            val abs = f.absolutePath
+            if (!abs.startsWith("/data/")) return false
+            for (seg in abs.split("/")) if (seg == "..") return false
+            val parent = f.parentFile ?: return false
+            return try {
+                val cp = parent.canonicalPath
+                when {
+                    cp.startsWith("/data/user/") -> cp.split("/").size >= 5
+                    cp.startsWith("/data/data/") -> cp.split("/").size >= 4
+                    else -> false
+                }
+            } catch (e: IOException) {
+                false
+            }
+        }
+
         /** Bytes under a file or folder, links not followed. */
         @JvmStatic
         fun size(f: File): Long {
@@ -832,9 +929,17 @@ class Userland(context: Context) {
 
         /** Deletes a file, or a folder and all in it; a link, not what it points to. */
         @JvmStatic
-        fun delete(f: File) {
+        fun delete(f: File?) {
+            if (f == null) return
+            deleteLocal(f)
+            if (existsNoFollow(f) && isSafeAppDataPath(f)) {
+                suCapture("rm -rf -- " + shellQuote(f.absolutePath), 10)
+            }
+        }
+
+        private fun deleteLocal(f: File) {
             try {
-                if (OsConstants.S_ISDIR(Os.lstat(f.path).st_mode)) f.listFiles()?.forEach { delete(it) }
+                if (OsConstants.S_ISDIR(Os.lstat(f.path).st_mode)) f.listFiles()?.forEach { deleteLocal(it) }
                 Os.remove(f.path)
             } catch (ignored: ErrnoException) {
                 // gone already, or not ours to delete
@@ -844,6 +949,42 @@ class Userland(context: Context) {
         @Throws(IOException::class)
         private fun mkdirs(dir: File?) {
             if (dir != null && !dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) throw IOException("mkdir $dir")
+        }
+
+        @Throws(IOException::class)
+        private fun ensureDir(dir: File) {
+            try {
+                mkdirs(dir)
+            } catch (e: IOException) {
+                if (!reclaimDirOwnership(dir)) throw e
+                mkdirs(dir)
+            }
+        }
+
+        private fun reclaimDirOwnership(dir: File?): Boolean {
+            if (dir == null || !isSafeAppDataPath(dir)) return false
+            val uid = android.os.Process.myUid()
+            if (uid == 0) return false
+            val q = shellQuote(dir.absolutePath)
+            val script = "mkdir -p $q 2>/dev/null || true\nchown $uid:$uid $q 2>/dev/null || true\n"
+            return suCapture(script, 5) != null
+        }
+
+        private fun reclaimOwnership(f: File?): Boolean {
+            if (f == null || !isSafeAppDataPath(f)) return false
+            val uid = android.os.Process.myUid()
+            if (uid == 0) return false
+            val parent = f.parentFile
+            val sb = StringBuilder()
+            if (parent != null && isSafeAppDataPath(parent)) {
+                val pq = shellQuote(parent.absolutePath)
+                sb.append("mkdir -p ").append(pq).append(" 2>/dev/null || true\n")
+                sb.append("chown ").append(uid).append(':').append(uid).append(' ').append(pq).append(" 2>/dev/null || true\n")
+            }
+            val fq = shellQuote(f.absolutePath)
+            sb.append("[ -e ").append(fq).append(" ] && chown ").append(uid).append(':').append(uid).append(' ').append(fq).append(" 2>/dev/null || true\n")
+            sb.append("rm -f ").append(shellQuote(f.absolutePath + ".part")).append(" 2>/dev/null || true\n")
+            return suCapture(sb.toString(), 5) != null
         }
 
         private fun chmod(f: File, mode: Int) {
@@ -857,6 +998,16 @@ class Userland(context: Context) {
         /** Atomically installs an executable script, skipping disk writes when already identical. */
         @Throws(IOException::class)
         private fun installExecutable(dest: File, text: String) {
+            try {
+                installExecutableOnce(dest, text)
+            } catch (e: IOException) {
+                if (!reclaimOwnership(dest)) throw e
+                installExecutableOnce(dest, text)
+            }
+        }
+
+        @Throws(IOException::class)
+        private fun installExecutableOnce(dest: File, text: String) {
             if (!Files.isSymbolicLink(dest.toPath()) && dest.isFile && dest.canExecute() && sameContent(dest, text)) {
                 return
             }
@@ -913,6 +1064,16 @@ class Userland(context: Context) {
         @JvmStatic
         @Throws(IOException::class)
         fun replace(f: File, text: String): Boolean {
+            return try {
+                replaceOnce(f, text)
+            } catch (e: IOException) {
+                if (!reclaimOwnership(f)) throw e
+                replaceOnce(f, text)
+            }
+        }
+
+        @Throws(IOException::class)
+        private fun replaceOnce(f: File, text: String): Boolean {
             if (Files.isSymbolicLink(f.toPath())) {
                 write(f, text)
                 return true

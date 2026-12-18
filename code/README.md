@@ -1,4 +1,4 @@
-# Claude Code for Android (v0.4.170)
+# Claude Code for Android (v0.4.172)
 
 Claude Code on the phone in one app, no Termux needed. Separate from the claude.ai app in
 `app/`: its own application id (`com.jeep.claudecode`), name and icon. No WebView: the
@@ -10,20 +10,21 @@ it stood and in which `traced` stretch (`Watchdog`): stops that come only now an
 
 ## How it works
 
-- The app carries its own Linux userland: Alpine (bash, Python, git, ripgrep, curl) with Claude
-  Code's linux-arm64-musl build, packed as `assets/runtime/rootfs.tar.xz` by
-  `runtime/build-rootfs.sh`, and Termux's proot (`runtime/fetch-proot.sh`). Both are built in
+- The app carries its own Linux userland: Debian (trixie: bash, Python, git, ripgrep, fd, curl) with Claude
+  Code's linux-arm64 build, packed as `assets/runtime/rootfs.tar.xz` by
+  `runtime/build-rootfs.sh`. It is built in
   CI (cached by the scripts' hash; Claude Code is not in it: on first launch the app installs the latest from Anthropic's releases with the userland's `claude-update`, which also updates it from the terminal). On first
-  launch, or after an update that brings a new userland, the app unpacks it into its files
-  (over what is there: `/root` and packages added with `apk add` stay). targetSdk is 28 so the
+  launch, or after an update that brings a new userland, the app cleans old OS directories while
+  keeping `/root` and unpacks it. targetSdk is 28 so the
   app may run programs from its own files, as Termux does.
-- On a rooted phone the userland runs as a native chroot, as root, instead of under proot: the
-  app asks `su`, the root shell makes a private mount namespace (`unshare -m`) and mounts
+- The userland runs as a native chroot, as root, instead of under proot: the
+  app asks `su`, the root shell makes a private mount namespace (`unshare -m`, isolated recursively
+  with `busybox-static`) and mounts
   `/proc`, `/sys`, `/dev`, Android's own `/system`, `/apex`, `/vendor`, `/product`,
   `/system_ext`, `/odm`, `/data` and storage in (`--rbind` for those whose submounts matter,
   as `/apex`'s modules and `/data/user/0`; a plain bind when that is not there), then
   `chroot`s with toybox and runs the command as root -- the phone's root, which is what a
-  terminal in it, `apk add` and Claude Code's tools get. A keeper beside it, started by the
+  terminal in it, `apt install` and Claude Code's tools get. A keeper beside it, started by the
   same script, gives the whole home back to the app's uid every second, so the app reads what
   root writes (a root's 0600 transcript would otherwise not be the app's to read); `.ssh` and
   `.gnupg` stay root's own. The keeper also ends the command when the app goes, since the app
@@ -74,7 +75,7 @@ it stood and in which `traced` stretch (`Watchdog`): stops that come only now an
   a README's JSON adds them; servers added with `claude mcp add` are listed with their state);
   storage; keeping it running; and 关于.
 - The top bar's right button (three dots) opens a small menu as the claude.ai app's (no outline, as wide as its rows, near the screen's edge) for what the app adds, kept off the screen otherwise: 文件 (a full-screen page of the userland's files from the open conversation's working folder, the way up as chips (/, ~, each folder), hidden files shown if asked; a text file is previewed in a sheet (its first 128 KB), a picture shown whole; a file's actions (a long press) are 用其他应用打开 and 分享 (lent read-only through `FileShare`, a content provider that is not exported, by a grant), 保存到手机 (a copy in Download, never over another), 在消息里引用 (its path in the box, relative in the conversation's folder), 复制路径, 重命名 and 删除; a folder's also 在这里开始新对话; the page's menu makes a folder), 用量 (a sheet: this conversation's context window as one bar split by kind, as Claude Code's /context counts it with `get_context_usage`, and the Claude.ai plan's five-hour and weekly limits as meters with when each starts again, from `api.anthropic.com/api/oauth/usage` as its /usage reads them, a model's own weekly limit named from its scope with its share of the week; and the limit resets the account holds (cedar_ember's grants, shown only to a caller calling itself Claude Code), each with a button spending one after asking, through `reset_rate_limits` as Claude Code's rate-limit menu does; the bridge's `/context`, `/usage` and `/reset`), 终端 and 搜索对话 (which puts `/find ` in the box). 终端 opens a terminal in the userland (`bash -l` as root in `/root`), built on
-  Termux's terminal emulator and view (Apache 2.0): for commands, `apk add`, and interactive
+  Termux's terminal emulator and view (Apache 2.0): for commands, `apt install`, and interactive
   programs such as vim or `claude` itself (its `/login` for a Claude subscription). A row of
   keys gives ESC, TAB, CTRL, ALT, arrows, common symbols and paste; pinch changes the text
   size. It takes the app's colours (light or dark), with ANSI colours readable on them. Back

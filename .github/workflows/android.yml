@@ -18,7 +18,12 @@ jobs:
         with:
           path: userland
           key: userland-${{ env.RUNTIME_ID }}
-      - name: Build the userland (Alpine, Claude Code)
+      - name: Install userland build tools
+        if: steps.userland.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y debootstrap qemu-user-binfmt xz-utils
+      - name: Build the userland (Debian, Claude Code)
         if: steps.userland.outputs.cache-hit != 'true'
         run: |
           mkdir -p userland
@@ -38,7 +43,7 @@ jobs:
           else
             gh release create "$tag" userland/rootfs.tar.xz --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --prerelease --title "Claude Code app userland $RUNTIME_ID" \
-              --notes "Alpine with Claude Code, downloaded by the Claude Code app on first launch."
+              --notes "Debian with Claude Code, downloaded by the Claude Code app on first launch."
           fi
       - name: Put the userland's address in the app
         run: |

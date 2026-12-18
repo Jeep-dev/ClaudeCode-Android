@@ -1,20 +1,21 @@
 #!/bin/sh
-# Builds the Linux userland the app runs Claude Code in: Alpine, a few packages and Claude Code,
-# packed as one tar.xz (unpacked by the app on first launch).
-# usage: build-rootfs.sh <aarch64|x86_64> <out.tar.xz>   (as root: apk sets file owners)
+# Builds the Linux userland the app runs Claude Code in: Debian (trixie) with Python, git and a few
+# packages, packed as one tar.xz (unpacked by the app on first launch; Claude Code itself is
+# downloaded then, with claude-update).
+# usage: build-rootfs.sh <aarch64|x86_64> <out.tar.xz>   (as root: debootstrap sets file owners)
 set -eu
 ARCH=$1
 OUT=$(realpath "$2")
-ALPINE=3.24
-ALPINE_RELEASE=3.24.2
-PACKAGES="bash python3 git ripgrep fd libgcc libstdc++ curl less ca-certificates tzdata"
-MIRROR=https://dl-cdn.alpinelinux.org/alpine
-# What the app's apk installs from later (fast from China, works anywhere).
-APP_MIRROR=https://mirrors.aliyun.com/alpine
+DEBIAN=trixie
+PACKAGES="bash,python3,git,ripgrep,fd-find,curl,less,ca-certificates,tzdata,busybox-static,procps,openssh-client"
+MIRROR=https://deb.debian.org/debian
+# What the app's apt installs from later (fast from China, works anywhere).
+APP_MIRROR=https://mirrors.aliyun.com/debian
+APP_SEC_MIRROR=https://mirrors.aliyun.com/debian-security
 
 case $ARCH in
-    aarch64) PLATFORM=linux-arm64-musl ;;
-    x86_64) PLATFORM=linux-x64-musl ;;
+    aarch64) DEB_ARCH=arm64; QEMU_ARCH=aarch64 ;;
+    x86_64) DEB_ARCH=amd64; QEMU_ARCH=x86_64 ;;
     *) echo "unknown arch $ARCH" >&2; exit 1 ;;
 esac
 
@@ -23,19 +24,47 @@ trap 'rm -rf "$work"' EXIT
 root=$work/root
 mkdir -p "$root"
 
-curl -fsSL "$MIRROR/v$ALPINE/releases/$ARCH/alpine-minirootfs-$ALPINE_RELEASE-$ARCH.tar.gz" | tar -xz -C "$root"
+SCRIPT=""
+if [ ! -e "/usr/share/debootstrap/scripts/$DEBIAN" ] && [ -e /usr/share/debootstrap/scripts/sid ]; then
+    SCRIPT=/usr/share/debootstrap/scripts/sid
+fi
 
-# apk for this machine, installing packages for $ARCH without running them.
 host=$(uname -m)
-curl -fsSL "$MIRROR/v$ALPINE/main/$host/APKINDEX.tar.gz" | tar -xzO APKINDEX > "$work/index"
-apkver=$(awk '/^P:apk-tools-static$/ {f=1} f && /^V:/ {print substr($0, 3); exit}' "$work/index")
-curl -fsSL "$MIRROR/v$ALPINE/main/$host/apk-tools-static-$apkver.apk" | tar -xz -C "$work" sbin/apk.static 2>/dev/null
-"$work/sbin/apk.static" --arch "$ARCH" --root "$root" --no-scripts --no-cache \
-    -X "$MIRROR/v$ALPINE/main" -X "$MIRROR/v$ALPINE/community" -U add $PACKAGES
+if [ "$host" = "$ARCH" ]; then
+    debootstrap --variant=minbase --arch="$DEB_ARCH" --include="$PACKAGES" \
+        "$DEBIAN" "$root" "$MIRROR" ${SCRIPT:+"$SCRIPT"}
+else
+    debootstrap --variant=minbase --arch="$DEB_ARCH" --foreign --include="$PACKAGES" \
+        "$DEBIAN" "$root" "$MIRROR" ${SCRIPT:+"$SCRIPT"}
+    copied_qemu=""
+    if ! grep -q 'flags:.*F' "/proc/sys/fs/binfmt_misc/qemu-${QEMU_ARCH}" 2>/dev/null; then
+        qemu_bin=$(command -v "qemu-${QEMU_ARCH}-static")
+        cp "$qemu_bin" "$root/usr/bin/"
+        copied_qemu="$root/usr/bin/$(basename "$qemu_bin")"
+    fi
+    chroot "$root" /debootstrap/debootstrap --second-stage
+    [ -n "$copied_qemu" ] && rm -f "$copied_qemu"
+fi
 
-printf '%s/v%s/main\n%s/v%s/community\n' "$APP_MIRROR" "$ALPINE" "$APP_MIRROR" "$ALPINE" > "$root/etc/apk/repositories"
-echo /bin/bash >> "$root/etc/shells"
-sed -i 's|^root:x:0:0:root:/root:/bin/sh$|root:x:0:0:root:/root:/bin/bash|' "$root/etc/passwd"
+cat > "$root/etc/apt/sources.list" <<EOF
+deb $APP_MIRROR $DEBIAN main contrib non-free non-free-firmware
+deb $APP_MIRROR $DEBIAN-updates main contrib non-free non-free-firmware
+deb $APP_SEC_MIRROR $DEBIAN-security main contrib non-free non-free-firmware
+EOF
+
+# Android's kernel restricts non-root socket/file access inside chroot, so apt's _apt sandbox user
+# cannot download packages reliably.
+mkdir -p "$root/etc/apt/apt.conf.d"
+cat > "$root/etc/apt/apt.conf.d/99android-chroot" <<'EOF'
+APT::Sandbox::User "root";
+EOF
+
+grep -qxF /bin/bash "$root/etc/shells" || echo /bin/bash >> "$root/etc/shells"
+sed -i 's|^\(root:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:\).*|\1/bin/bash|' "$root/etc/passwd"
+
+# Debian packages fd as fdfind; expose fd too for tools expecting it.
+mkdir -p "$root/usr/local/bin"
+ln -sf /usr/bin/fdfind "$root/usr/local/bin/fd"
 
 # Claude Code is not in it: the app installs it from Anthropic's releases with claude-update on
 # first launch, and claude-update updates it, the only place it comes from.
@@ -46,8 +75,9 @@ cat > "$root/usr/local/bin/claude-update" <<'UPDATE'
 set -eu
 B=https://downloads.claude.ai/claude-code-releases
 V=${1:-$(curl -fsSL "$B/latest")}
-case $(uname -m) in aarch64) P=linux-arm64-musl ;; *) P=linux-x64-musl ;; esac
+case $(uname -m) in aarch64|arm64) P=linux-arm64 ;; *) P=linux-x64 ;; esac
 sum=$(curl -fsSL "$B/$V/manifest.json" | python3 -c "import json,sys; print(json.load(sys.stdin)['platforms']['$P']['checksum'])")
+trap 'rm -f /tmp/claude.new' EXIT
 curl -fL -o /tmp/claude.new "$B/$V/$P/claude"
 echo "$sum  /tmp/claude.new" | sha256sum -c -
 chmod 755 /tmp/claude.new
@@ -56,6 +86,8 @@ mv -f /tmp/claude.new /usr/local/bin/claude
 UPDATE
 chmod 755 "$root/usr/local/bin/claude-update"
 
-rm -rf "$root/var/cache/apk/"*
+rm -rf "$root/var/cache/apt/archives/"*.deb "$root/var/cache/apt/archives/partial/"* "$root/var/lib/apt/lists/"*
+rm -rf "$root/dev/"* "$root/proc/"* "$root/sys/"* "$root/tmp/"* "$root/run/"*
+rm -f "$root/etc/resolv.conf"
 tar --numeric-owner --hard-dereference -C "$root" -cf - . | xz -T0 -6 > "$OUT"
 ls -l "$OUT"
